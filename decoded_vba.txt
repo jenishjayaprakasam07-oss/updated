@@ -1,0 +1,896 @@
+Option Explicit
+
+' ===============================================================
+' CARVEx Genie Workbook Builder (Combined Phase 1 + Phase 2)
+' Generated: 2026-04-02
+' ===============================================================
+' Single entry macro builds the workbook and then adds Amount values
+' to all 4 report pivots after the pivots are created.
+'
+' ENTRY POINT TO RUN:
+'   Main_CARVExGenieSetup
+' ===============================================================
+
+Private ADX_CLUSTER As String
+Private ADX_DATABASE As String
+Private PROJECT_NAME As String
+
+Private gErrors As String
+Private gStepErrors As Long
+
+' ===============================================================
+' MAIN ENTRY POINT
+' ===============================================================
+Sub Main_CARVExGenieSetup()
+
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    Application.Calculation = xlCalculationManual
+
+    gErrors = ""
+    gStepErrors = 0
+' ===============================================================
+    Call LoadConfiguration
+' ===============================================================
+    Debug.Print "========================================="
+    Debug.Print "[CARVEx] CARVEx Genie Workbook Builder v13"
+    Debug.Print "========================================="
+
+    ' === PHASE 1: CONNECTIONS & RELATIONSHIPS ===
+    Debug.Print vbCrLf & "[CARVEx] Step 1/9: Cleaning up prior run..."
+    Call CleanupAll
+
+    Debug.Print vbCrLf & "[CARVEx] Step 2/9: Creating ADX connections..."
+    On Error Resume Next
+    Call LoadADXViewToModel("vwDataExtract")
+    Call LoadADXViewToModel("vwSECReconciliation")
+    Call LoadADXViewToModel("vwdimAdjCatID")
+    Call LoadADXViewToModel("vwdimPeriod")
+    Call LoadADXViewToModel("vwdimAccount")
+    Call LoadADXViewToModel("vwdimEntity")
+    On Error GoTo 0
+
+    Debug.Print vbCrLf & "[CARVEx] Step 3/9: Refreshing connections (sign in when prompted)..."
+    Application.ScreenUpdating = True
+    Call RefreshAllConnections
+    Application.ScreenUpdating = False
+
+    Debug.Print vbCrLf & "[CARVEx] Step 4/9: Verifying model tables..."
+    Call VerifyModelTables
+
+    Debug.Print vbCrLf & "[CARVEx] Step 5/9: Creating relationships..."
+    Call CreateRelationships
+
+    ' === STABILIZE DATA MODEL BEFORE PIVOTS ===
+    Debug.Print vbCrLf & "[CARVEx] Stabilizing Data Model (5s)..."
+    Application.ScreenUpdating = True
+    DoEvents
+    Application.Wait Now + TimeValue("00:00:05")
+    DoEvents
+    Application.ScreenUpdating = False
+
+    ' === PHASE 1B: BUILD REPORT TABS / PIVOTS ===
+    Debug.Print vbCrLf & "[CARVEx] Step 6/9: Diagnosing cube fields..."
+    Call DiagnoseCubeFields
+
+    Debug.Print vbCrLf & "[CARVEx] Step 7/9: Creating report tabs..."
+    Call SafeCreateTab("FS", "Balance Sheet", "BS", 48.83)
+    Call SafeCreateTab("FS", "Income Statement", "IS", 32.83)
+    Call CreateSeparatorTab
+    Call SafeCreateTab("Recon", "BS - SEC Reconciliation", "BS", 19.5)
+    Call SafeCreateTab("Recon", "IS - SEC Reconciliation", "IS", 18.5)
+
+    ' === PHASE 2: ADD AMOUNT TO ALL COMPLETED PIVOTS ===
+    Debug.Print vbCrLf & "[CARVEx] Step 8/9: Adding Amount measures to pivots..."
+    Call AddAmountToAllPivots
+
+    Debug.Print vbCrLf & "[CARVEx] Step 9/9: Final formatting..."
+    Call CleanupDefaultSheets
+    Call ApplyGlobalFormatting
+
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    Application.StatusBar = False
+
+    Debug.Print vbCrLf & "========================================="
+    If gStepErrors = 0 Then
+        Debug.Print "[CARVEx] COMPLETE - 0 errors"
+
+        Dim sMsg As String
+        sMsg = "CARVEx workbook setup complete!" & vbCrLf & vbCrLf
+        sMsg = sMsg & "Report tabs: Balance Sheet, Income Statement," & vbCrLf
+        sMsg = sMsg & "BS - SEC Reconciliation, IS - SEC Reconciliation." & vbCrLf & vbCrLf
+        sMsg = sMsg & "Check Immediate Window (Ctrl+G) for full log."
+
+        MsgBox sMsg, vbInformation, "CARVEx Genie"
+    Else
+        Debug.Print "[CARVEx] COMPLETE with " & gStepErrors & " error(s)"
+        MsgBox "Setup completed with " & gStepErrors & " error(s)." & vbCrLf & _
+               "Check Immediate Window (Ctrl+G) for details." & vbCrLf & vbCrLf & _
+               "Errors:" & gErrors, vbExclamation, "CARVEx Genie"
+    End If
+    Debug.Print "========================================="
+
+End Sub
+'==================================================================
+'Load ADX configuration dynamically from Project Configuration sheet
+'===================================================================
+Private Sub LoadConfiguration()
+
+    Dim ws As Worksheet
+
+    Set ws = ThisWorkbook.Worksheets("Project Configuration")
+
+    PROJECT_NAME = Trim(ws.Range("D6").Value)
+
+    ADX_CLUSTER = Trim(ws.Range("D13").Value)
+    ADX_DATABASE = Trim(ws.Range("D14").Value)
+
+   ' Validate configuration values first
+    If ADX_CLUSTER = "" Then
+    MsgBox "ADX Cluster URI is blank in Project Configuration sheet.", vbCritical
+    Exit Sub
+    End If
+
+    If ADX_DATABASE = "" Then
+    MsgBox "ADX Database Name is blank in Project Configuration sheet.", vbCritical
+    Exit Sub
+    End If
+
+    ' Build full ADX URL if only cluster name is provided
+    If InStr(1, ADX_CLUSTER, "https://", vbTextCompare) = 0 Then
+    ADX_CLUSTER = "https://" & ADX_CLUSTER
+    End If
+
+    If InStr(1, ADX_CLUSTER, ".kusto.windows.net", vbTextCompare) = 0 Then
+    ADX_CLUSTER = ADX_CLUSTER & ".kusto.windows.net"
+    End If
+
+
+    Debug.Print "[CARVEx] Project Name : " & PROJECT_NAME
+    Debug.Print "[CARVEx] ADX Cluster : " & ADX_CLUSTER
+    Debug.Print "[CARVEx] ADX Database : " & ADX_DATABASE
+
+End Sub
+' ===============================================================
+' HELPERS
+' ===============================================================
+Private Function SheetExists(sheetName As String) As Boolean
+    Dim ws As Worksheet
+    On Error Resume Next
+    Set ws = ThisWorkbook.Worksheets(sheetName)
+    SheetExists = (Not ws Is Nothing)
+    On Error GoTo 0
+End Function
+
+Private Sub LogError(stepName As String, errNum As Long, errDesc As String)
+    Dim msg As String
+    msg = "ERROR in " & stepName & ": #" & errNum & " - " & errDesc
+    Debug.Print "[CARVEx] *** " & msg
+    gErrors = gErrors & vbCrLf & " - " & msg
+    gStepErrors = gStepErrors + 1
+End Sub
+
+Private Sub SafeCreateTab(tabType As String, tabName As String, reportFilter As String, colWidth As Double)
+    Debug.Print "[CARVEx] Creating: " & tabName
+    On Error Resume Next
+    If tabType = "FS" Then
+        Call CreateFSTab(tabName, reportFilter, colWidth)
+    ElseIf tabType = "Recon" Then
+        Call CreateReconTab(tabName, reportFilter, colWidth)
+    End If
+
+    If Err.Number <> 0 Then
+        Call LogError(tabType & "(" & tabName & ")", Err.Number, Err.Description)
+        Err.Clear
+    Else
+        Debug.Print "[CARVEx] OK: " & tabName
+    End If
+    On Error GoTo 0
+End Sub
+
+Private Sub SafeAddRelationship(factTable As String, factCol As String, _
+                                dimTable As String, dimCol As String)
+    Debug.Print "[CARVEx] Trying: [" & factTable & "]." & factCol & _
+                " -> [" & dimTable & "]." & dimCol
+    On Error Resume Next
+    ThisWorkbook.Model.ModelRelationships.Add _
+        ThisWorkbook.Model.ModelTables(factTable).ModelTableColumns(factCol), _
+        ThisWorkbook.Model.ModelTables(dimTable).ModelTableColumns(dimCol)
+
+    If Err.Number <> 0 Then
+        Call LogError(factTable & "." & factCol & " -> " & dimTable & "." & dimCol, _
+                      Err.Number, Err.Description)
+        Err.Clear
+    Else
+        Debug.Print "[CARVEx] OK"
+    End If
+    On Error GoTo 0
+End Sub
+
+' ===============================================================
+' CLEANUP EVERYTHING
+' ===============================================================
+Private Sub CleanupAll()
+    Application.DisplayAlerts = False
+
+    Dim i As Long
+    Dim sheetNames As Variant
+    sheetNames = Array("Balance Sheet", "Income Statement", _
+                       "Reconciliations>>", "BS - SEC Reconciliation", _
+                       "IS - SEC Reconciliation")
+
+    For i = LBound(sheetNames) To UBound(sheetNames)
+        If SheetExists(CStr(sheetNames(i))) Then
+            ThisWorkbook.Worksheets(CStr(sheetNames(i))).Delete
+        End If
+    Next i
+
+    ' Delete hidden data sheets from prior runs
+    Dim ws As Worksheet
+    Dim sheetsToDelete() As String
+    Dim sCount As Long: sCount = 0
+
+    For Each ws In ThisWorkbook.Worksheets
+        If Left(ws.Name, 2) = "vw" Then
+            sCount = sCount + 1
+            ReDim Preserve sheetsToDelete(1 To sCount)
+            sheetsToDelete(sCount) = ws.Name
+        End If
+    Next ws
+
+    For i = 1 To sCount
+        On Error Resume Next
+        ThisWorkbook.Worksheets(sheetsToDelete(i)).Visible = xlSheetVisible
+        ThisWorkbook.Worksheets(sheetsToDelete(i)).Delete
+        On Error GoTo 0
+    Next i
+
+    ' Delete slicer caches
+    On Error Resume Next
+    Dim sc As SlicerCache
+    Dim scNames() As String
+    Dim scCount As Long: scCount = 0
+
+    For Each sc In ThisWorkbook.SlicerCaches
+        scCount = scCount + 1
+        ReDim Preserve scNames(1 To scCount)
+        scNames(scCount) = sc.Name
+    Next sc
+
+    For i = 1 To scCount
+        ThisWorkbook.SlicerCaches(scNames(i)).Delete
+    Next i
+    On Error GoTo 0
+
+    ' Delete model relationships
+    On Error Resume Next
+    Dim rel As Object
+    Dim relNames() As String
+    Dim rCount As Long: rCount = 0
+
+    For Each rel In ThisWorkbook.Model.ModelRelationships
+        rCount = rCount + 1
+        ReDim Preserve relNames(1 To rCount)
+        relNames(rCount) = rel.Name
+    Next rel
+
+    For i = 1 To rCount
+        ThisWorkbook.Model.ModelRelationships(relNames(i)).Delete
+    Next i
+    On Error GoTo 0
+
+    ' Delete Power Queries
+    Dim qry As Object
+    Dim qNames() As String
+    Dim qCount As Long: qCount = 0
+
+    For Each qry In ThisWorkbook.Queries
+        qCount = qCount + 1
+        ReDim Preserve qNames(1 To qCount)
+        qNames(qCount) = qry.Name
+    Next qry
+
+    For i = 1 To qCount
+        On Error Resume Next
+        ThisWorkbook.Queries(qNames(i)).Delete
+        On Error GoTo 0
+    Next i
+
+    ' Delete connections (except built-in)
+    Dim conn As WorkbookConnection
+    Dim cNames() As String
+    Dim cCount As Long: cCount = 0
+
+    For Each conn In ThisWorkbook.Connections
+        If conn.Name <> "ThisWorkbookDataModel" Then
+            cCount = cCount + 1
+            ReDim Preserve cNames(1 To cCount)
+            cNames(cCount) = conn.Name
+        End If
+    Next conn
+
+    For i = 1 To cCount
+        On Error Resume Next
+        ThisWorkbook.Connections(cNames(i)).Delete
+        On Error GoTo 0
+    Next i
+
+    Application.DisplayAlerts = True
+    Debug.Print "[CARVEx] Cleanup done."
+End Sub
+
+' ===============================================================
+' LOAD ADX VIEW TO DATA MODEL
+' ===============================================================
+Private Sub LoadADXViewToModel(viewName As String)
+    Debug.Print "[CARVEx] Loading: " & viewName
+
+    Dim mFormula As String
+    mFormula = "let" & vbCrLf & _
+               " Source = AzureDataExplorer.Contents(" & _
+               Chr(34) & ADX_CLUSTER & Chr(34) & ", " & _
+               Chr(34) & ADX_DATABASE & Chr(34) & ", " & _
+               Chr(34) & viewName & Chr(34) & ", " & _
+               "[MaxRows=null, MaxSize=null, NoTruncate=null, " & _
+               "AdditionalSetStatements=null])" & vbCrLf & _
+               "in" & vbCrLf & _
+               " Source"
+
+    On Error Resume Next
+    ThisWorkbook.Queries.Add Name:=viewName, Formula:=mFormula
+    If Err.Number <> 0 Then
+        Call LogError("Query.Add(" & viewName & ")", Err.Number, Err.Description)
+        Err.Clear
+        On Error GoTo 0
+        Exit Sub
+    End If
+    On Error GoTo 0
+
+    Dim connStr As String
+    connStr = "OLEDB;Provider=Microsoft.Mashup.OleDb.1;" & _
+              "Data Source=$Workbook$;Location=" & viewName & _
+              ";Extended Properties=" & Chr(34) & Chr(34)
+
+    On Error Resume Next
+    ThisWorkbook.Connections.Add2 _
+        Name:="Query - " & viewName, _
+        Description:="ADX connection to " & viewName, _
+        ConnectionString:=connStr, _
+        CommandText:=viewName, _
+        lCmdtype:=3, _
+        CreateModelConnection:=True, _
+        ImportRelationships:=False
+
+    If Err.Number <> 0 Then
+        Call LogError("Connection.Add2(" & viewName & ")", Err.Number, Err.Description)
+        Err.Clear
+        On Error GoTo 0
+        Exit Sub
+    End If
+    On Error GoTo 0
+
+    Debug.Print "[CARVEx] OK: " & viewName
+End Sub
+
+' ===============================================================
+' REFRESH ALL CONNECTIONS
+' ===============================================================
+Private Sub RefreshAllConnections()
+    Dim conn As WorkbookConnection
+
+    For Each conn In ThisWorkbook.Connections
+        If conn.Name = "ThisWorkbookDataModel" Then GoTo NextConn
+
+        If Left(conn.Name, 8) = "Query - " Then
+            Debug.Print "[CARVEx] Refreshing: " & conn.Name
+            On Error Resume Next
+            conn.OLEDBConnection.BackgroundQuery = False
+            conn.Refresh
+            If Err.Number <> 0 Then
+                Call LogError("Refresh(" & conn.Name & ")", Err.Number, Err.Description)
+                Err.Clear
+            Else
+                Debug.Print "[CARVEx] OK"
+            End If
+            On Error GoTo 0
+        End If
+NextConn:
+    Next conn
+
+    Debug.Print "[CARVEx] Refresh complete."
+End Sub
+
+' ===============================================================
+' VERIFY MODEL TABLES
+' ===============================================================
+Private Sub VerifyModelTables()
+    Dim tbl As Object
+    Dim tableCount As Long: tableCount = 0
+
+    Debug.Print "[CARVEx] Model tables:"
+    On Error Resume Next
+    For Each tbl In ThisWorkbook.Model.ModelTables
+        Debug.Print "[CARVEx] [" & tbl.Name & "] rows=" & tbl.RecordCount
+
+        Dim col As Object
+        Dim colList As String: colList = ""
+        For Each col In tbl.ModelTableColumns
+            If colList <> "" Then colList = colList & ", "
+            colList = colList & col.Name
+        Next col
+        Debug.Print "[CARVEx] Columns: " & colList
+        tableCount = tableCount + 1
+    Next tbl
+    On Error GoTo 0
+
+    Debug.Print "[CARVEx] Total: " & tableCount
+End Sub
+
+' ===============================================================
+' CREATE RELATIONSHIPS
+' ===============================================================
+Private Sub CreateRelationships()
+    Call SafeAddRelationship("vwDataExtract", "Period", "vwdimPeriod", "Period")
+    Call SafeAddRelationship("vwDataExtract", "AdjCatID", "vwdimAdjCatID", "AdjCatID")
+    Call SafeAddRelationship("vwDataExtract", "Account", "vwdimAccount", "Account")
+    Call SafeAddRelationship("vwDataExtract", "Entity", "vwdimEntity", "Entity")
+
+    Call SafeAddRelationship("vwSECReconciliation", "Period", "vwdimPeriod", "Period")
+    Call SafeAddRelationship("vwSECReconciliation", "AdjCatID", "vwdimAdjCatID", "AdjCatID")
+    Call SafeAddRelationship("vwSECReconciliation", "Account", "vwdimAccount", "Account")
+    Call SafeAddRelationship("vwSECReconciliation", "Entity", "vwdimEntity", "Entity")
+
+    Debug.Print "[CARVEx] Relationships complete."
+End Sub
+
+' ===============================================================
+' DIAGNOSE CUBE FIELDS
+' ===============================================================
+Private Sub DiagnoseCubeFields()
+    On Error Resume Next
+
+    Dim pc As PivotCache
+    Set pc = ThisWorkbook.PivotCaches.Create(SourceType:=xlExternal, _
+                                             SourceData:=ThisWorkbook.Connections("ThisWorkbookDataModel"))
+    If Err.Number <> 0 Then
+        Debug.Print "[CARVEx] Cannot create PivotCache for diagnosis: #" & Err.Number & " - " & Err.Description
+        Err.Clear
+        On Error GoTo 0
+        Exit Sub
+    End If
+
+    Dim tmpWs As Worksheet
+    Set tmpWs = ThisWorkbook.Worksheets.Add
+    tmpWs.Name = "_CARVEx_Diag_Temp"
+
+    Dim pt As PivotTable
+    Set pt = pc.CreatePivotTable(TableDestination:=tmpWs.Range("A1"), _
+                                 TableName:="pvtDiag")
+    If Err.Number <> 0 Then
+        Debug.Print "[CARVEx] Cannot create diag pivot: #" & Err.Number & " - " & Err.Description
+        Err.Clear
+        Application.DisplayAlerts = False
+        tmpWs.Delete
+        Application.DisplayAlerts = True
+        On Error GoTo 0
+        Exit Sub
+    End If
+
+    Debug.Print "[CARVEx] Cube fields available (first 50):"
+    Dim cf As CubeField
+    Dim cfCount As Long: cfCount = 0
+    For Each cf In pt.CubeFields
+        cfCount = cfCount + 1
+        Debug.Print "[CARVEx] " & cf.Name & " (type=" & cf.CubeFieldType & ")"
+        If cfCount >= 50 Then
+            Debug.Print "[CARVEx] ... (truncated)"
+            Exit For
+        End If
+    Next cf
+    Debug.Print "[CARVEx] Total cube fields: " & pt.CubeFields.Count
+    On Error GoTo 0
+
+    Application.DisplayAlerts = False
+    tmpWs.Delete
+    Application.DisplayAlerts = True
+End Sub
+
+' ===============================================================
+' BALANCE SHEET / INCOME STATEMENT TAB CREATION
+' ===============================================================
+Private Sub CreateFSTab(tabName As String, reportFilter As String, rowLabelWidth As Double)
+    On Error Resume Next
+
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+    ws.Name = tabName
+    Debug.Print "[CARVEx] OK Sheet"
+
+    ws.Range("B8").Value = PROJECT_NAME
+    ws.Range("B8").Font.Bold = True
+    ws.Range("B8").Font.Size = 10
+
+    ws.Columns("A").ColumnWidth = 2.83
+    ws.Columns("C").ColumnWidth = rowLabelWidth
+    ws.Columns("D").ColumnWidth = 17.5
+    ws.Columns("E").ColumnWidth = 13.33
+
+    Dim pc As PivotCache
+    Set pc = ThisWorkbook.PivotCaches.Create(SourceType:=xlExternal, _
+                                             SourceData:=ThisWorkbook.Connections("ThisWorkbookDataModel"))
+    Debug.Print "[CARVEx] OK PivotCache"
+
+    Dim pt As PivotTable
+    Set pt = pc.CreatePivotTable(TableDestination:=ws.Range("C14"), _
+                                 TableName:="pvt" & Replace(Replace(tabName, " ", ""), "-", ""))
+    Debug.Print "[CARVEx] OK CreatePivotTable"
+
+    If pt Is Nothing Then
+        Debug.Print "[CARVEx] FATAL: pt is Nothing"
+        On Error GoTo 0
+        Exit Sub
+    End If
+
+    ' Filter
+    pt.CubeFields("[vwdimAccount].[Report]").Orientation = xlPageField
+    pt.CubeFields("[vwdimAccount].[Report]").CurrentPageName = "[vwdimAccount].[Report].&[" & reportFilter & "]"
+    Debug.Print "[CARVEx] OK Filter"
+
+    ' Rows
+    pt.CubeFields("[vwdimAccount].[Level 2]").Orientation = xlRowField
+    pt.CubeFields("[vwdimAccount].[Level 2]").Position = 1
+
+    pt.CubeFields("[vwdimAccount].[Level 3]").Orientation = xlRowField
+    pt.CubeFields("[vwdimAccount].[Level 3]").Position = 2
+
+    pt.CubeFields("[vwdimAccount].[Level 4]").Orientation = xlRowField
+    pt.CubeFields("[vwdimAccount].[Level 4]").Position = 3
+
+    pt.CubeFields("[vwdimAccount].[Account_Combo]").Orientation = xlRowField
+    pt.CubeFields("[vwdimAccount].[Account_Combo]").Position = 4
+    Debug.Print "[CARVEx] OK Rows"
+
+    ' Columns
+    pt.CubeFields("[vwdimPeriod].[Qtr_Year]").Orientation = xlColumnField
+    pt.CubeFields("[vwdimPeriod].[Qtr_Year]").Position = 1
+
+    pt.CubeFields("[vwdimAdjCatID].[Adj_Level01]").Orientation = xlColumnField
+    pt.CubeFields("[vwdimAdjCatID].[Adj_Level01]").Position = 2
+    Debug.Print "[CARVEx] OK Columns"
+
+    ' Values are intentionally added later in Phase 2 after all pivots exist
+
+    pt.RowAxisLayout xlCompactRow
+    pt.HasAutoFormat = False
+    pt.ShowTableStyleRowStripes = False
+
+    ' Collapse Level 4 drill-down
+    On Error Resume Next
+    pt.CubeFields("[vwdimAccount].[Level 4]").EnableMultiplePageItems = False
+    pt.PivotFields("[vwdimAccount].[Level 4].[Level 4]").ShowDetail = False
+    pt.PivotFields("[vwdimAccount].[Level 4].[Level 4]").DrilledDown = False
+    On Error GoTo 0
+
+    Call AddSlicers(ws, pt)
+    Debug.Print "[CARVEx] OK Slicers"
+
+    ws.Cells.Font.Size = 8
+    ws.Range("B8").Font.Size = 10
+    ws.Range("B8").Font.Bold = True
+    ws.Tab.Color = RGB(142, 169, 219)
+
+    On Error GoTo 0
+    Debug.Print "[CARVEx] OK: " & tabName
+End Sub
+
+' ===============================================================
+' SEC RECONCILIATION TAB CREATION
+' ===============================================================
+Private Sub CreateReconTab(tabName As String, reportFilter As String, colIWidth As Double)
+    On Error Resume Next
+
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+    ws.Name = tabName
+    Debug.Print "[CARVEx] OK Sheet"
+
+    ws.Range("B8").Value = PROJECT_NAME
+    ws.Range("B8").Font.Bold = True
+    ws.Range("B8").Font.Size = 10
+
+    ws.Columns("A").ColumnWidth = 2.83
+    ws.Columns("C").ColumnWidth = 15.66
+    ws.Columns("D").ColumnWidth = 17.5
+    ws.Columns("E").ColumnWidth = 21.16
+    ws.Columns("F").ColumnWidth = 13.66
+    ws.Columns("G").ColumnWidth = 11#
+    ws.Columns("H").ColumnWidth = 10.5
+    ws.Columns("I").ColumnWidth = colIWidth
+
+    Dim pc As PivotCache
+    Set pc = ThisWorkbook.PivotCaches.Create(SourceType:=xlExternal, _
+                                             SourceData:=ThisWorkbook.Connections("ThisWorkbookDataModel"))
+    Debug.Print "[CARVEx] OK PivotCache"
+
+    Dim pt As PivotTable
+    Set pt = pc.CreatePivotTable(TableDestination:=ws.Range("C14"), _
+                                 TableName:="pvt" & Replace(Replace(Replace(tabName, " ", ""), "-", ""), ">", ""))
+    Debug.Print "[CARVEx] OK CreatePivotTable"
+
+    If pt Is Nothing Then
+        Debug.Print "[CARVEx] FATAL: pt is Nothing"
+        On Error GoTo 0
+        Exit Sub
+    End If
+
+    ' Filter
+    pt.CubeFields("[vwSECReconciliation].[Report]").Orientation = xlPageField
+    pt.CubeFields("[vwSECReconciliation].[Report]").CurrentPageName = "[vwSECReconciliation].[Report].&[" & reportFilter & "]"
+    Debug.Print "[CARVEx] OK Filter"
+
+    ' Rows (tabular layout)
+    pt.CubeFields("[vwdimPeriod].[Year]").Orientation = xlRowField
+    pt.CubeFields("[vwdimPeriod].[Year]").Position = 1
+
+    pt.CubeFields("[vwdimPeriod].[Qtr_Year]").Orientation = xlRowField
+    pt.CubeFields("[vwdimPeriod].[Qtr_Year]").Position = 2
+
+    pt.CubeFields("[vwSECReconciliation].[10K_Level1]").Orientation = xlRowField
+    pt.CubeFields("[vwSECReconciliation].[10K_Level1]").Position = 3
+
+    pt.CubeFields("[vwSECReconciliation].[10K_Level2]").Orientation = xlRowField
+    pt.CubeFields("[vwSECReconciliation].[10K_Level2]").Position = 4
+
+    pt.CubeFields("[vwSECReconciliation].[Account]").Orientation = xlRowField
+    pt.CubeFields("[vwSECReconciliation].[Account]").Position = 5
+    Debug.Print "[CARVEx] OK Rows"
+
+    ' Columns
+    pt.CubeFields("[vwSECReconciliation].[Source]").Orientation = xlColumnField
+    pt.CubeFields("[vwSECReconciliation].[Source]").Position = 1
+    Debug.Print "[CARVEx] OK Columns"
+
+    ' Values are intentionally added later in Phase 2 after all pivots exist
+
+    pt.RowAxisLayout xlTabularRow
+    pt.HasAutoFormat = False
+    pt.ShowTableStyleRowStripes = False
+    pt.ColumnGrand = True
+    pt.RowGrand = True
+
+    ' Repeat all item labels (tabular layout)
+    pt.RepeatAllLabels xlRepeatLabels
+
+    ' Collapse 10K_Level2 drill-down
+    On Error Resume Next
+    pt.CubeFields("[vwSECReconciliation].[10K_Level2]").EnableMultiplePageItems = False
+    pt.PivotFields("[vwSECReconciliation].[10K_Level2].[10K_Level2]").ShowDetail = False
+    pt.PivotFields("[vwSECReconciliation].[10K_Level2].[10K_Level2]").DrilledDown = False
+    On Error GoTo 0
+
+    Call AddSlicers(ws, pt, "vwSECReconciliation")
+    Debug.Print "[CARVEx] OK Slicers"
+
+    ws.Cells.Font.Size = 8
+    ws.Range("B8").Font.Size = 10
+    ws.Range("B8").Font.Bold = True
+    ws.Tab.Color = RGB(146, 195, 139)
+
+    On Error GoTo 0
+    Debug.Print "[CARVEx] OK: " & tabName
+End Sub
+
+' ===============================================================
+' PHASE 2 - POST-BUILD ADD AMOUNT VALUES TO ALL REPORT PIVOTS
+' ===============================================================
+Private Sub AddAmountToAllPivots()
+
+    Dim configs As Variant
+    Dim i As Long
+    Dim failedList As String
+
+    ' Sheet Name, PivotTable Name, CubeField Unique Name
+    configs = Array( _
+        Array("Balance Sheet", "pvtBalanceSheet", "[vwDataExtract].[Amount]"), _
+        Array("Income Statement", "pvtIncomeStatement", "[vwDataExtract].[Amount]"), _
+        Array("BS - SEC Reconciliation", "pvtBSSECReconciliation", "[vwSECReconciliation].[Amount]"), _
+        Array("IS - SEC Reconciliation", "pvtISSECReconciliation", "[vwSECReconciliation].[Amount]") _
+    )
+
+    For i = LBound(configs) To UBound(configs)
+        If Not AddImplicitSumMeasureToPivot( _
+            CStr(configs(i)(0)), _
+            CStr(configs(i)(1)), _
+            CStr(configs(i)(2)), _
+            "Sum of Amount") Then
+
+            failedList = failedList & vbCrLf & _
+                         "- Sheet: " & CStr(configs(i)(0)) & _
+                         " | Pivot: " & CStr(configs(i)(1))
+        End If
+    Next i
+
+    If Len(failedList) > 0 Then
+        Call LogError("AddAmountToAllPivots", 9001, _
+                      "Amount could not be added to:" & failedList)
+        MsgBox "Amount could not be added to the following pivot(s):" & vbCrLf & _
+               failedList, vbExclamation, "CARVEx Genie"
+    Else
+        Debug.Print "[CARVEx] Amount added successfully (or already existed) for all configured pivots."
+    End If
+
+End Sub
+
+Private Function AddImplicitSumMeasureToPivot( _
+    ByVal wsName As String, _
+    ByVal ptName As String, _
+    ByVal amountCubeFieldName As String, _
+    ByVal captionName As String) As Boolean
+
+    Dim ws As Worksheet
+    Dim pt As PivotTable
+    Dim cfAmount As CubeField
+    Dim cfMeasure As CubeField
+    Dim pf As PivotField
+
+    On Error GoTo FailHandler
+
+    Set ws = ThisWorkbook.Worksheets(wsName)
+    Set pt = ws.PivotTables(ptName)
+
+    Debug.Print "[CARVEx] Phase 2 -> " & wsName & " / " & ptName
+
+    ' Already exists?
+    If DataFieldExists(pt, captionName, amountCubeFieldName) Then
+        Debug.Print "[CARVEx] Amount already exists in Values."
+        Call ApplyAccountingFormatToPivot(pt)
+        AddImplicitSumMeasureToPivot = True
+        Exit Function
+    End If
+
+    If pt.PivotCache.OLAP Then
+        Set cfAmount = pt.CubeFields(amountCubeFieldName)
+
+        ' Create/get implicit SUM measure from Amount attribute
+        On Error Resume Next
+        Set cfMeasure = pt.CubeFields.GetMeasure(cfAmount.Name, xlSum, captionName)
+
+        If cfMeasure Is Nothing Then
+            Err.Clear
+            Set cfMeasure = pt.CubeFields.GetMeasure(cfAmount, xlSum, captionName)
+        End If
+        On Error GoTo FailHandler
+
+        If cfMeasure Is Nothing Then GoTo FailHandler
+
+        cfMeasure.Orientation = xlDataField
+    Else
+        ' Fallback in case pivot is ever non-OLAP
+        Set pf = pt.PivotFields("Amount")
+        pt.AddDataField pf, captionName, xlSum
+    End If
+
+    Call ApplyAccountingFormatToPivot(pt)
+
+    AddImplicitSumMeasureToPivot = True
+    Debug.Print "[CARVEx] OK Amount added."
+    Exit Function
+
+FailHandler:
+    Debug.Print "[CARVEx] FAIL Amount add -> " & wsName & " / " & ptName & _
+                " (#" & Err.Number & ") " & Err.Description
+    AddImplicitSumMeasureToPivot = False
+End Function
+
+Private Function DataFieldExists( _
+    ByVal pt As PivotTable, _
+    ByVal captionName As String, _
+    ByVal amountCubeFieldName As String) As Boolean
+
+    Dim pf As PivotField
+    Dim targetCaption As String
+    Dim targetCube As String
+
+    targetCaption = LCase$(captionName)
+    targetCube = LCase$(amountCubeFieldName)
+
+    On Error Resume Next
+    For Each pf In pt.DataFields
+        If LCase$(pf.Caption) = targetCaption _
+           Or LCase$(pf.Caption) = "amount" _
+           Or LCase$(pf.SourceName) = targetCube _
+           Or InStr(1, LCase$(pf.SourceName), "amount", vbTextCompare) > 0 _
+           Or InStr(1, LCase$(pf.Name), "amount", vbTextCompare) > 0 Then
+            DataFieldExists = True
+            Exit Function
+        End If
+    Next pf
+    On Error GoTo 0
+
+    DataFieldExists = False
+End Function
+
+Private Sub ApplyAccountingFormatToPivot(ByVal pt As PivotTable)
+    On Error Resume Next
+
+    Dim sAcctFmt As String
+    sAcctFmt = "_(* #,##0_);_(* (#,##0);_(* ""-""??_);_(@_)"
+
+    If Not pt.DataBodyRange Is Nothing Then
+        pt.DataBodyRange.NumberFormat = sAcctFmt
+    End If
+
+    On Error GoTo 0
+End Sub
+
+' ===============================================================
+' SLICERS (shared for all tabs)
+' ===============================================================
+Private Sub AddSlicers(ws As Worksheet, pt As PivotTable, Optional tenKSource As String = "vwdimAccount")
+    On Error Resume Next
+
+    Dim sc As SlicerCache
+    Dim sl As Slicer
+
+    Set sc = ThisWorkbook.SlicerCaches.Add2(pt, "[vwdimPeriod].[Year]")
+    Set sl = sc.Slicers.Add(ws, , , "Year", 5, 200, 100, 80)
+    sl.Shape.Placement = xlFreeFloating
+
+    Set sc = ThisWorkbook.SlicerCaches.Add2(pt, "[vwdimPeriod].[Qtr_Year]")
+    Set sl = sc.Slicers.Add(ws, , , "Qtr_Year", 5, 310, 100, 80)
+    sl.Shape.Placement = xlFreeFloating
+
+    Set sc = ThisWorkbook.SlicerCaches.Add2(pt, "[" & tenKSource & "].[10K_Level1]")
+    Set sl = sc.Slicers.Add(ws, , , "10K_Level1", 5, 420, 100, 80)
+    sl.Shape.Placement = xlFreeFloating
+
+    Set sc = ThisWorkbook.SlicerCaches.Add2(pt, "[" & tenKSource & "].[10K_Level2]")
+    Set sl = sc.Slicers.Add(ws, , , "10K_Level2", 5, 530, 100, 80)
+    sl.Shape.Placement = xlFreeFloating
+
+    If Err.Number <> 0 Then
+        Debug.Print "[CARVEx] Slicer warning: " & Err.Description
+        Err.Clear
+    End If
+    On Error GoTo 0
+End Sub
+
+' ===============================================================
+' SEPARATOR TAB
+' ===============================================================
+Private Sub CreateSeparatorTab()
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+    ws.Name = "Reconciliations>>"
+    ws.Columns("A").ColumnWidth = 9.33
+    ws.Tab.Color = RGB(198, 218, 196)
+End Sub
+
+' ===============================================================
+' CLEANUP DEFAULT SHEETS & GLOBAL FORMATTING
+' ===============================================================
+Private Sub CleanupDefaultSheets()
+    Dim ws As Worksheet
+
+    Application.DisplayAlerts = False
+    For Each ws In ThisWorkbook.Worksheets
+        If Left(ws.Name, 5) = "Sheet" Then
+            If ThisWorkbook.Worksheets.Count > 1 Then ws.Delete
+        End If
+    Next ws
+    Application.DisplayAlerts = True
+End Sub
+
+Private Sub ApplyGlobalFormatting()
+    Dim ws As Worksheet
+
+    For Each ws In ThisWorkbook.Worksheets
+        ws.Activate
+        ActiveWindow.DisplayGridlines = False
+        ws.Cells.EntireColumn.AutoFit
+    Next ws
+
+    If SheetExists("Balance Sheet") Then ThisWorkbook.Worksheets("Balance Sheet").Activate
+End Sub
